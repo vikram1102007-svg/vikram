@@ -1,9 +1,13 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const freshness = require("../freshness.js");
 const api = require("../api.js");
 const locales = require("../locales.js");
+const safety = require("../safety.js");
+const results = require("../results.js");
 
 const HOUR = 60 * 60 * 1000;
 const now = Date.parse("2026-11-23T06:30:00.000Z");
@@ -130,4 +134,125 @@ test("English and Tamil translations contain the required interface labels", () 
     }
   }
   assert.equal(locales.getLocale("unknown").heroTitle, locales.getLocale("en").heroTitle);
+});
+
+
+test("availability request aborts after its timeout and reports a retryable message", async () => {
+  await assert.rejects(
+    api.fetchAvailability({
+      baseUrl: "https://api.example.org",
+      medicine: "Paracetamol",
+      timeoutMs: 10,
+      fetchImpl: (_url, options) => new Promise((_resolve, reject) => {
+        options.signal.addEventListener("abort", () => reject(new Error("aborted")), {
+          once: true
+        });
+      })
+    }),
+    /request timed out/
+  );
+});
+
+
+test("availability timeout remains active while response JSON is being read", async () => {
+  await assert.rejects(
+    api.fetchAvailability({
+      baseUrl: "https://api.example.org",
+      medicine: "Paracetamol",
+      timeoutMs: 10,
+      fetchImpl: async (_url, options) => ({
+        ok: true,
+        status: 200,
+        json: () => new Promise((_resolve, reject) => {
+          options.signal.addEventListener("abort", () => reject(new Error("body aborted")), {
+            once: true
+          });
+        })
+      })
+    }),
+    /request timed out/
+  );
+});
+
+
+test("safety notice accurately changes between demo, API and invalid configuration modes", () => {
+  for (const language of ["en", "ta"]) {
+    const demo = safety.getSafetyNotice(language, "demo");
+    const apiNotice = safety.getSafetyNotice(language, "api");
+    const configError = safety.getSafetyNotice(language, "configError");
+    assert.ok(demo.text.length > 0);
+    assert.ok(apiNotice.text.length > 0);
+    assert.ok(configError.text.length > 0);
+    assert.notEqual(demo.text, apiNotice.text);
+    assert.notEqual(apiNotice.text, configError.text);
+    assert.ok(configError.text.toLowerCase().includes("api") ||
+      language === "ta");
+  }
+  assert.match(safety.getSafetyNotice("en", "demo").text, /fictional/i);
+  assert.match(safety.getSafetyNotice("en", "api").text, /does not guarantee stock/i);
+  assert.match(safety.getSafetyNotice("en", "configError").text, /not substituted/i);
+  assert.equal(safety.getSafetyNotice("unknown", "api").footer,
+    safety.getSafetyNotice("en", "api").footer);
+});
+
+
+test("main app bootstrap initializes the API readiness indicator after loading its module", () => {
+  const appSource = fs.readFileSync(path.join(__dirname, "../app.js"), "utf8");
+  const html = fs.readFileSync(path.join(__dirname, "../index.html"), "utf8");
+  assert.match(appSource, /MediReachConnection\.init\(document\)/);
+  assert.ok(html.indexOf("connection.js") < html.indexOf("app.js"));
+});
+
+test("availability filters and sorting are dynamic, stable, and do not mutate API records", () => {
+  const records = [
+    { status: "available", verified_at: "2026-11-22T10:00:00Z" },
+    { status: "low_stock", verified_at: "2026-11-23T10:00:00Z" },
+    { status: "available", verified_at: "2026-11-20T10:00:00Z" },
+    { status: "not_reported", verified_at: "bad-date" }
+  ];
+  const originalOrder = records.slice();
+  const referenceNow = Date.parse("2026-11-26T06:00:00.000Z");
+
+  const newest = results.filterAndSort(records, { sort: "newest" }, freshness);
+  assert.deepEqual(newest.map((record) => record.status),
+    ["low_stock", "available", "available", "not_reported"]);
+  assert.deepEqual(records, originalOrder);
+
+  const available = results.filterAndSort(records, {
+    status: "available",
+    freshness: "all",
+    sort: "oldest"
+  }, freshness);
+  assert.deepEqual(available, [records[2], records[0]]);
+
+  const outdated = results.filterAndSort(records, {
+    freshness: "outdated",
+    sort: "newest",
+    nowMs: referenceNow
+  }, freshness);
+  assert.deepEqual(outdated, [records[0], records[2]]);
+
+  const needsConfirmation = results.filterAndSort(records, {
+    freshness: "confirm",
+    sort: "newest",
+    nowMs: referenceNow
+  }, freshness);
+  assert.deepEqual(needsConfirmation, [records[1], records[3]]);
+
+  const noMatch = results.filterAndSort(records, {
+    status: "unavailable",
+    freshness: "all"
+  }, freshness);
+  assert.deepEqual(noMatch, []);
+});
+
+test("dynamic filter controls are translated and included before the results region", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../index.html"), "utf8");
+  const appSource = fs.readFileSync(path.join(__dirname, "../app.js"), "utf8");
+  for (const id of ["stock-filter", "freshness-filter", "sort-filter"]) {
+    assert.match(html, new RegExp('id="' + id + '"'));
+    assert.match(appSource, new RegExp('getElementById\\("' + id + '"\\)'));
+  }
+  assert.ok(html.indexOf("results.js") < html.indexOf("app.js"));
+  assert.match(appSource, /MediReachResults\.filterAndSort/);
 });
